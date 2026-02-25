@@ -27,6 +27,7 @@ from pocket_tts.default_parameters import (
 )
 from pocket_tts.models.tts_model import TTSModel, export_model_state
 from pocket_tts.utils.logging_utils import enable_logging
+from pocket_tts.utils.quantization import normalize_quantization_mode
 from pocket_tts.utils.utils import PREDEFINED_VOICES, size_of_dict
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,31 @@ logger = logging.getLogger(__name__)
 cli_app = typer.Typer(
     help="Kyutai Pocket TTS - Text-to-Speech generation tool", pretty_exceptions_show_locals=False
 )
+
+
+def _load_model_for_cli(
+    config: str,
+    *,
+    temperature: float = DEFAULT_TEMPERATURE,
+    lsd_decode_steps: int = DEFAULT_LSD_DECODE_STEPS,
+    noise_clamp: float | None = DEFAULT_NOISE_CLAMP,
+    eos_threshold: float = DEFAULT_EOS_THRESHOLD,
+    quantization_mode: str | None = None,
+) -> TTSModel:
+    try:
+        return TTSModel.load_model(
+            config,
+            temperature,
+            lsd_decode_steps,
+            noise_clamp,
+            eos_threshold,
+            quantization=quantization_mode,
+        )
+    except RuntimeError as exc:
+        if quantization_mode is None:
+            raise
+        logger.error("Failed to load model with quantization '%s': %s", quantization_mode, exc)
+        raise typer.Exit(code=1) from exc
 
 
 # ------------------------------------------------------
@@ -188,11 +214,19 @@ def serve(
             help="Path to locally-saved model config .yaml file or model variant signature"
         ),
     ] = DEFAULT_VARIANT,
+    quantization: Annotated[
+        str, typer.Option(help="Quantization mode: none or int8 (experimental, CPU-only)")
+    ] = "none",
 ):
     """Start the FastAPI server."""
 
     global tts_model, global_model_state
-    tts_model = TTSModel.load_model(config)
+    try:
+        quantization_mode = normalize_quantization_mode(quantization)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        raise typer.Exit(code=1) from exc
+    tts_model = _load_model_for_cli(config, quantization_mode=quantization_mode)
 
     # Pre-load the voice prompt
     global_model_state = tts_model.get_state_for_audio_prompt(voice)
@@ -236,6 +270,9 @@ def generate(
     max_tokens: Annotated[
         int, typer.Option(help="Maximum number of tokens per chunk.")
     ] = MAX_TOKEN_PER_CHUNK,
+    quantization: Annotated[
+        str, typer.Option(help="Quantization mode: none or int8 (experimental, CPU-only)")
+    ] = "none",
 ):
     """Generate speech using Kyutai Pocket TTS."""
     log_level = logging.ERROR if quiet else logging.INFO
@@ -247,10 +284,29 @@ def generate(
         if not text.strip():
             logger.error("No input received from stdin.")
             raise typer.Exit(code=1)
-        tts_model = TTSModel.load_model(
-            config, temperature, lsd_decode_steps, noise_clamp, eos_threshold
+        try:
+            quantization_mode = normalize_quantization_mode(quantization)
+        except ValueError as exc:
+            logger.error("%s", exc)
+            raise typer.Exit(code=1) from exc
+        if quantization_mode is not None and device != "cpu":
+            logger.error("Quantization mode '%s' is currently CPU-only.", quantization_mode)
+            raise typer.Exit(code=1)
+        tts_model = _load_model_for_cli(
+            config,
+            temperature=temperature,
+            lsd_decode_steps=lsd_decode_steps,
+            noise_clamp=noise_clamp,
+            eos_threshold=eos_threshold,
+            quantization_mode=quantization_mode,
         )
-        tts_model.to(device)
+        if quantization_mode is None:
+            tts_model.to(device)
+        else:
+            logger.info(
+                "Skipping `model.to(%s)` because quantized mode currently runs on CPU.",
+                device,
+            )
 
         model_state_for_voice = tts_model.get_state_for_audio_prompt(voice)
         # Stream audio generation directly to file or stdout

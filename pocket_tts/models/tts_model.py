@@ -34,6 +34,7 @@ from pocket_tts.modules.dummy_quantizer import DummyQuantizer
 from pocket_tts.modules.seanet import SEANetDecoder, SEANetEncoder
 from pocket_tts.modules.stateful_module import StatefulModule, increment_steps, init_states
 from pocket_tts.utils.config import Config, load_config
+from pocket_tts.utils.quantization import apply_quantization
 from pocket_tts.utils.utils import (
     PREDEFINED_VOICES,
     display_execution_time,
@@ -76,6 +77,8 @@ class TTSModel(nn.Module):
         self.eos_threshold = eos_threshold
         self.config = config
         self.has_voice_cloning = True
+        self.quantization_mode = "none"
+        self.quantization_report = None
 
     @property
     def device(self) -> str:
@@ -84,6 +87,22 @@ class TTSModel(nn.Module):
     @property
     def sample_rate(self) -> int:
         return self.config.mimi.sample_rate
+
+    def _refresh_stateful_module_names(self) -> None:
+        """Re-attach absolute names used by streaming stateful modules.
+
+        Quantization may replace submodules (for example dynamic `nn.Linear`) and
+        invalidate names assigned during initial model construction.
+        """
+        top_modules = [self.flow_lm]
+        if hasattr(self, "mimi"):
+            top_modules.append(self.mimi)
+
+        for top_module in top_modules:
+            for module_name, module in top_module.named_modules():
+                if not isinstance(module, StatefulModule):
+                    continue
+                module._module_absolute_name = module_name
 
     @classmethod
     def _from_pydantic_config(
@@ -176,11 +195,7 @@ class TTSModel(nn.Module):
         logging.info(f"TTS Model loaded successfully. Its size is {size_in_mb} MB")
 
         # TODO: move this in the __init__ and make self.mimi in __init__
-        for top_module in (tts_model.flow_lm, tts_model.mimi):
-            for module_name, module in top_module.named_modules():
-                if not isinstance(module, StatefulModule):
-                    continue
-                module._module_absolute_name = module_name
+        tts_model._refresh_stateful_module_names()
 
         return tts_model
 
@@ -192,6 +207,7 @@ class TTSModel(nn.Module):
         lsd_decode_steps: int = DEFAULT_LSD_DECODE_STEPS,
         noise_clamp: float | int | None = DEFAULT_NOISE_CLAMP,
         eos_threshold: float = DEFAULT_EOS_THRESHOLD,
+        quantization: str | None = None,
     ) -> Self:
         """Load a pre-trained TTS model with specified configuration.
 
@@ -210,6 +226,8 @@ class TTSModel(nn.Module):
                 is applied. Helps prevent extreme values in generation.
             eos_threshold: Threshold for end-of-sequence detection. Higher values
                 make the model more likely to continue generating.
+            quantization: Optional quantization mode. Supported values are `None` / `"none"`
+                (default) and `"int8"` (experimental FlowLM-focused dynamic int8 on CPU).
 
         Returns:
             TTSModel: Fully initialized model with loaded weights on cpu, ready for
@@ -229,6 +247,9 @@ class TTSModel(nn.Module):
 
             # Load with custom parameters
             model = TTSModel.load_model(variant="b6369a24", temp=0.5, lsd_decode_steps=5, eos_threshold=-3.0)
+
+            # Load with experimental int8 quantization
+            model = TTSModel.load_model(quantization="int8")
             ```
         """
         if str(config).endswith(".yaml"):
@@ -241,6 +262,23 @@ class TTSModel(nn.Module):
         tts_model = TTSModel._from_pydantic_config_with_weights(
             config, temp, lsd_decode_steps, noise_clamp, eos_threshold
         )
+        quantization_report = apply_quantization(tts_model, quantization)
+        tts_model.quantization_mode = quantization_report.mode
+        tts_model.quantization_report = quantization_report
+        if quantization_report.mode != "none":
+            tts_model._refresh_stateful_module_names()
+            logger.info(
+                (
+                    "Loaded TTS model with quantization=%s (engine=%s, quantized_linears=%s, "
+                    "remaining_float_linears=%s)"
+                ),
+                quantization_report.mode,
+                quantization_report.engine,
+                quantization_report.quantized_linear_count,
+                quantization_report.remaining_float_linear_count,
+            )
+        else:
+            logger.info("Loaded TTS model with quantization=none")
         return tts_model
 
     def _run_flow_lm_and_increment_step(

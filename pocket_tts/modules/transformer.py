@@ -29,6 +29,33 @@ def _build_attention_mask(
     return mask[:, None]
 
 
+def _cache_tensor_metadata(linear: nn.Module) -> tuple[torch.device, torch.dtype]:
+    """Infer cache allocation metadata from a projection module.
+
+    Quantized dynamic Linear modules expose `weight()` (method) instead of a tensor attribute,
+    and that packed weight dtype is `qint8` while the projection output stays floating point.
+    Cache state stores K/V activations, so it must use the activation dtype (float) rather than
+    packed weight dtype.
+    """
+
+    weight_attr = getattr(linear, "weight", None)
+
+    if isinstance(weight_attr, torch.Tensor):
+        return weight_attr.device, weight_attr.dtype
+
+    if callable(weight_attr):
+        qweight = weight_attr()
+        dtype = torch.float32 if qweight.is_quantized else qweight.dtype
+        return qweight.device, dtype
+
+    for tensor in (*linear.parameters(), *linear.buffers()):
+        if tensor.is_floating_point():
+            return tensor.device, tensor.dtype
+        return tensor.device, torch.float32
+
+    return torch.device("cpu"), torch.float32
+
+
 # Per-layer streaming state schemas (returned by init_state and stored in model_state):
 # - Linear cache (FlowLM / full causal):
 #   - offset: torch.long[B]  # absolute time index for the next write / RoPE offset
@@ -118,8 +145,7 @@ class StreamingMultiheadAttention(StatefulModule):
         self.out_proj = nn.Linear(embed_dim, mult * embed_dim, bias=False)
 
     def init_state(self, batch_size: int, sequence_length: int) -> dict[str, torch.Tensor]:
-        device = self.in_proj.weight.device
-        dtype = self.in_proj.weight.dtype
+        device, dtype = _cache_tensor_metadata(self.in_proj)
         return self._cache_backend.init_state(batch_size, sequence_length, device, dtype)
 
     def increment_step(self, state: dict, increment: int = 1):
